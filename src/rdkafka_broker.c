@@ -6708,6 +6708,9 @@ void rd_kafka_broker_decommission(rd_kafka_t *rk,
         /* And for the cached coordinators: a coordinator request would wait
          * for this broker to come up again, which it never does. */
         rd_kafka_coord_cache_evict(&rk->rk_coord_cache, rkb);
+        /* The requests that wait for it already may get no state change to
+         * wake them up. */
+        rd_kafka_coord_rkb_monitor_cb(rkb);
 
         if (RD_KAFKA_IS_SHARE_CONSUMER(rk) &&
             rkb->rkb_source == RD_KAFKA_LEARNED) {

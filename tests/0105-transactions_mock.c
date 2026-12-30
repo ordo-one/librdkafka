@@ -4057,34 +4057,46 @@ static void do_test_txn_rebootstrap_coordinator(void) {
 
 
 /**
- * @brief The group coordinator used by send_offsets_to_transaction() is
- *        decommissioned by the re-bootstrap sequence that starts when all
- *        brokers are down.
+ * @brief The cached group coordinator of send_offsets_to_transaction() is
+ *        decommissioned: by the re-bootstrap sequence that starts when all
+ *        brokers are down, or, with \p hidden, because Metadata no longer
+ *        lists it while the other brokers stay connected.
  *
- * Verify that the call finds the coordinator again when the brokers are back,
- * rather than waiting for the decommissioned broker to come up.
+ * Verify that the next call looks for the coordinator again, rather than
+ * waiting for the decommissioned broker to come up.
  */
-static void do_test_txn_rebootstrap_group_coordinator(void) {
+static void do_test_txn_decommissioned_group_coord(rd_bool_t hidden) {
+        const char *topic = "mytopic";
+        const char *txnid = "myTxnId";
+        const char *grpid = "myGrpId";
         rd_kafka_t *rk;
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_topic_partition_list_t *offsets;
         rd_kafka_consumer_group_metadata_t *cgmetadata;
-        const char *topic = "test";
+        const struct rd_kafka_metadata *md;
         int i;
 
-        SUB_TEST_QUICK();
+        SUB_TEST("hidden=%s", RD_STR_ToF(hidden));
+
+        test_curr->is_fatal_cb = error_is_fatal_cb;
+        allowed_error          = RD_KAFKA_RESP_ERR__TRANSPORT;
 
         /* With a single broker it is certain that all brokers are down. */
-        rk = create_txn_producer(&mcluster, "txnid", 1, NULL);
-
-        allowed_error          = RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN;
-        test_curr->is_fatal_cb = error_is_fatal_cb;
+        rk = create_txn_producer(&mcluster, txnid, hidden ? 3 : 1, NULL);
 
         rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
 
+        if (hidden) {
+                /* Nothing but the group coordinator is to change state. */
+                rd_kafka_mock_coordinator_set(mcluster, "group", grpid, 1);
+                rd_kafka_mock_coordinator_set(mcluster, "transaction", txnid,
+                                              2);
+                rd_kafka_mock_partition_set_leader(mcluster, topic, 0, 2);
+        }
+
         offsets = rd_kafka_topic_partition_list_new(1);
         rd_kafka_topic_partition_list_add(offsets, topic, 0)->offset = 12;
-        cgmetadata = rd_kafka_consumer_group_metadata_new("mygroupid");
+        cgmetadata = rd_kafka_consumer_group_metadata_new(grpid);
 
         TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
 
@@ -4092,6 +4104,9 @@ static void do_test_txn_rebootstrap_group_coordinator(void) {
                 TEST_SAY("Transaction #%d\n", i);
 
                 TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+                /* The delivery also shows that the client is connected again:
+                 * a later state change would wake up the coordinator
+                 * request. */
                 test_produce_msgs2(rk, topic, 0, 0, i, 1, NULL, 0);
                 TEST_CALL_ERROR__(rd_kafka_send_offsets_to_transaction(
                     rk, offsets, cgmetadata, 20 * 1000));
@@ -4100,13 +4115,24 @@ static void do_test_txn_rebootstrap_group_coordinator(void) {
                 if (i > 0)
                         break;
 
-                TEST_CALL_ERR__(rd_kafka_mock_broker_set_down(mcluster, 1));
-                rd_sleep(2);
-                TEST_CALL_ERR__(rd_kafka_mock_broker_set_up(mcluster, 1));
-
-                /* Let the client connect: a state change would wake up the
-                 * coordinator request. */
-                rd_sleep(3);
+                if (hidden) {
+                        TEST_CALL_ERR__(
+                            rd_kafka_mock_broker_remove_from_metadata(mcluster,
+                                                                      1));
+                        rd_kafka_mock_coordinator_set(mcluster, "group", grpid,
+                                                      2);
+                        TEST_CALL_ERR__(
+                            rd_kafka_metadata(rk, 0, NULL, &md, 5000));
+                        rd_kafka_metadata_destroy(md);
+                        /* Let the decommissioned broker disconnect. */
+                        rd_sleep(1);
+                } else {
+                        TEST_CALL_ERR__(
+                            rd_kafka_mock_broker_set_down(mcluster, 1));
+                        rd_sleep(2);
+                        TEST_CALL_ERR__(
+                            rd_kafka_mock_broker_set_up(mcluster, 1));
+                }
         }
 
         rd_kafka_consumer_group_metadata_destroy(cgmetadata);
@@ -4189,7 +4215,8 @@ int main_0105_transactions_mock(int argc, char **argv) {
 
         do_test_txn_rebootstrap_coordinator();
 
-        do_test_txn_rebootstrap_group_coordinator();
+        do_test_txn_decommissioned_group_coord(rd_false);
+        do_test_txn_decommissioned_group_coord(rd_true);
 
         do_test_out_of_order_seq();
 
