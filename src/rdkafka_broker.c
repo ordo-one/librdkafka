@@ -6705,6 +6705,10 @@ void rd_kafka_broker_decommission(rd_kafka_t *rk,
                 rd_kafka_wrunlock(rk);
         }
 
+        /* And for the cached coordinators: a coordinator request would wait
+         * for this broker to come up again, which it never does. */
+        rd_kafka_coord_cache_evict(&rk->rk_coord_cache, rkb);
+
         if (RD_KAFKA_IS_SHARE_CONSUMER(rk) &&
             rkb->rkb_source == RD_KAFKA_LEARNED) {
                 rd_kafka_share_acks_clear_during_broker_decommission(rk, rkb);

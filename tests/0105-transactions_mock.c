@@ -4056,6 +4056,70 @@ static void do_test_txn_rebootstrap_coordinator(void) {
 }
 
 
+/**
+ * @brief The group coordinator used by send_offsets_to_transaction() is
+ *        decommissioned by the re-bootstrap sequence that starts when all
+ *        brokers are down.
+ *
+ * Verify that the call finds the coordinator again when the brokers are back,
+ * rather than waiting for the decommissioned broker to come up.
+ */
+static void do_test_txn_rebootstrap_group_coordinator(void) {
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_topic_partition_list_t *offsets;
+        rd_kafka_consumer_group_metadata_t *cgmetadata;
+        const char *topic = "test";
+        int i;
+
+        SUB_TEST_QUICK();
+
+        /* With a single broker it is certain that all brokers are down. */
+        rk = create_txn_producer(&mcluster, "txnid", 1, NULL);
+
+        allowed_error          = RD_KAFKA_RESP_ERR__ALL_BROKERS_DOWN;
+        test_curr->is_fatal_cb = error_is_fatal_cb;
+
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
+
+        offsets = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(offsets, topic, 0)->offset = 12;
+        cgmetadata = rd_kafka_consumer_group_metadata_new("mygroupid");
+
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
+
+        for (i = 0; i < 2; i++) {
+                TEST_SAY("Transaction #%d\n", i);
+
+                TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+                test_produce_msgs2(rk, topic, 0, 0, i, 1, NULL, 0);
+                TEST_CALL_ERROR__(rd_kafka_send_offsets_to_transaction(
+                    rk, offsets, cgmetadata, 20 * 1000));
+                TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, 20 * 1000));
+
+                if (i > 0)
+                        break;
+
+                TEST_CALL_ERR__(rd_kafka_mock_broker_set_down(mcluster, 1));
+                rd_sleep(2);
+                TEST_CALL_ERR__(rd_kafka_mock_broker_set_up(mcluster, 1));
+
+                /* Let the client connect: a state change would wake up the
+                 * coordinator request. */
+                rd_sleep(3);
+        }
+
+        rd_kafka_consumer_group_metadata_destroy(cgmetadata);
+        rd_kafka_topic_partition_list_destroy(offsets);
+        rd_kafka_destroy(rk);
+
+        allowed_error          = RD_KAFKA_RESP_ERR_NO_ERROR;
+        test_curr->is_fatal_cb = NULL;
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0105_transactions_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -4124,6 +4188,8 @@ int main_0105_transactions_mock(int argc, char **argv) {
         do_test_txn_switch_coordinator_refresh();
 
         do_test_txn_rebootstrap_coordinator();
+
+        do_test_txn_rebootstrap_group_coordinator();
 
         do_test_out_of_order_seq();
 
